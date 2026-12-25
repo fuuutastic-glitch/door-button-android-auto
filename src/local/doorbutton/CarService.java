@@ -17,37 +17,46 @@ import android.service.media.MediaBrowserService;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 /**
- * Shows the door in Android Auto as a media app with one item, named by the user.
+ * Shows the doors in Android Auto as a media app with one item per chosen button, named by the user.
  *
- * Only a tap on that item presses the button. Play, resume, media keys and voice searches
+ * Only a tap on an item presses its button. Play, resume, media keys and voice searches
  * do nothing, because Android Auto can send those without the driver asking.
  */
 public class CarService extends MediaBrowserService {
     static final String ROOT = "root";
     static final String TAB = "door";
     private static final String OPEN = "open:";
+    private static final String SETUP = "setup";
     private static final String ANDROID_AUTO = "com.google.android.projection.gearhead";
     private static final long COOLDOWN_MS = 15_000;
     private static final long MESSAGE_MS = 6_000;
 
-    /** The running copy, so a new name can reach the car straight away. */
+    /** The running copy, so changes can reach the car straight away. */
     private static CarService running;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
 
     private MediaSession session;
-    /** Changes after every use and restart, so an old or replayed tap cannot open the door. */
-    private String openId = newOpenId();
-    private long lastPress = -COOLDOWN_MS;
+    /** New after every use and restart, so an old or replayed tap cannot open a door. */
+    private final Map<String, WidgetHolder.Door> openIds = new LinkedHashMap<>();
+    private String usedId;
+    /** When each button was last pressed. Separate, so a gate and a garage can follow quickly. */
+    private final Map<String, Long> lastPress = new HashMap<>();
 
-    private static String newOpenId() {
-        return OPEN + UUID.randomUUID();
+    private void renewIds() {
+        openIds.clear();
+        for (WidgetHolder.Door door : WidgetHolder.get(this).doors()) {
+            openIds.put(OPEN + UUID.randomUUID(), door);
+        }
+        notifyChildrenChanged(TAB); // Gives the list fresh items.
     }
-
     @Override
     public void onCreate() {
         super.onCreate();
@@ -65,7 +74,8 @@ public class CarService extends MediaBrowserService {
         });
         session.setActive(true);
         setSessionToken(session.getSessionToken());
-        showState(PlaybackState.STATE_NONE, null);
+        showState(PlaybackState.STATE_NONE, "Door Button", null);
+        renewIds();
         running = this;
     }
 
@@ -102,17 +112,27 @@ public class CarService extends MediaBrowserService {
         boolean trusted = ANDROID_AUTO.equals(caller) || getPackageName().equals(caller);
         if (trusted && ROOT.equals(parentId)) {
             // Android Auto shows this level as a tab, which it may open by itself.
-            items.add(item(TAB, "Door", null, MediaItem.FLAG_BROWSABLE));
+            items.add(item(TAB, "Doors", null, MediaItem.FLAG_BROWSABLE));
         } else if (trusted && TAB.equals(parentId)) {
-            String problem = WidgetHolder.get(this).problem();
-            items.add(new MediaItem(new MediaDescription.Builder()
-                    .setMediaId(openId)
-                    .setTitle(WidgetHolder.get(this).title())
-                    .setSubtitle(problem == null ? "Ready" : problem)
-                    .setIconBitmap(picture(R.drawable.ic_open, 320))
-                    .build(), MediaItem.FLAG_PLAYABLE));
+            for (Map.Entry<String, WidgetHolder.Door> entry : openIds.entrySet()) {
+                String problem = WidgetHolder.get(this).problem(entry.getValue());
+                items.add(button(entry.getKey(), entry.getValue().title,
+                        problem == null ? "Ready" : problem));
+            }
+            if (items.isEmpty()) {
+                items.add(button(SETUP, "Door Button", "Finish setup on the phone"));
+            }
         }
         result.sendResult(items);
+    }
+
+    private MediaItem button(String id, String title, String subtitle) {
+        return new MediaItem(new MediaDescription.Builder()
+                .setMediaId(id)
+                .setTitle(title)
+                .setSubtitle(subtitle)
+                .setIconBitmap(picture(R.drawable.ic_open, 320))
+                .build(), MediaItem.FLAG_PLAYABLE);
     }
 
     /** Drawn here because Android Auto turns icons it loads by address into plain white. */
@@ -130,49 +150,53 @@ public class CarService extends MediaBrowserService {
     }
 
     private void tapped(String mediaId) {
-        if (coolingDown()) {
+        if (SETUP.equals(mediaId)) {
+            showState(PlaybackState.STATE_ERROR, "Door Button", "Finish setup on the phone.");
             return;
         }
-        boolean current = openId.equals(mediaId);
-        openId = newOpenId();
-        notifyChildrenChanged(TAB); // Gives the list a fresh item.
-        if (!current) {
-            log("Car: refused, out-of-date item");
-            showState(PlaybackState.STATE_ERROR, "Go back and tap the button again.");
-            return;
-        }
-        openDoor("Car tap");
-    }
-
-    private boolean coolingDown() {
-        if (SystemClock.elapsedRealtime() - lastPress < COOLDOWN_MS) {
+        if (mediaId != null && mediaId.equals(usedId)) {
             log("Car: ignored repeat request");
-            return true;
+            return;
         }
-        return false;
+        WidgetHolder.Door door = openIds.get(mediaId);
+        renewIds();
+        if (door == null) {
+            log("Car: refused, out-of-date item");
+            showState(PlaybackState.STATE_ERROR, "Door Button", "Go back and tap the button again.");
+            return;
+        }
+        usedId = mediaId;
+        Long last = lastPress.get(door.key());
+        if (last != null && SystemClock.elapsedRealtime() - last < COOLDOWN_MS) {
+            log("Car: " + door.title + " was just pressed, not pressed again");
+            showState(PlaybackState.STATE_ERROR, door.title, "Already sent. Wait a few seconds.");
+            return;
+        }
+        openDoor(door);
     }
 
-    private void openDoor(String reason) {
-        lastPress = SystemClock.elapsedRealtime();
+    private void openDoor(WidgetHolder.Door door) {
+        lastPress.put(door.key(), SystemClock.elapsedRealtime());
         // Keeps the phone awake long enough for ButterflyMX to take over. Times out by itself.
         getSystemService(PowerManager.class)
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "doorbutton:car").acquire(15_000);
-        if (WidgetHolder.get(this).press(reason)) {
+        if (WidgetHolder.get(this).press(door, "Car tap")) {
             // Only means the request was sent: the door itself cannot be seen from here.
-            showSent();
+            showSent(door);
         } else {
-            showState(PlaybackState.STATE_ERROR, "Not sent. Use the ButterflyMX app.");
+            showState(PlaybackState.STATE_ERROR, door.title, "Not sent. Use the ButterflyMX app.");
         }
     }
-
     /**
      * Shows "Request Sent" with an amber checkmark. No actions and no length, so Android Auto
      * has no play button or track time to draw.
      */
-    private void showSent() {
+    private void showSent(WidgetHolder.Door door) {
+        // With several doors, say which one, so a wrong tap is noticed.
+        String watch = openIds.size() > 1 ? door.title + ": watch the door" : "watch the door";
         session.setMetadata(new MediaMetadata.Builder()
                 .putString(MediaMetadata.METADATA_KEY_TITLE, "Request Sent")
-                .putString(MediaMetadata.METADATA_KEY_ARTIST, "watch the door")
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, watch)
                 .putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, picture(R.drawable.ic_sent, 320))
                 .putLong(MediaMetadata.METADATA_KEY_DURATION, -1)
                 .build());
@@ -195,10 +219,10 @@ public class CarService extends MediaBrowserService {
         }, MESSAGE_MS);
     }
 
-    /** Shows the new name or button in the car without reconnecting. */
+    /** Shows changed names or buttons in the car without reconnecting. */
     static void refresh() {
         if (running != null) {
-            running.notifyChildrenChanged(TAB);
+            running.renewIds();
         }
     }
 
@@ -206,9 +230,9 @@ public class CarService extends MediaBrowserService {
         WidgetHolder.get(this).log(message);
     }
 
-    private void showState(int state, String error) {
+    private void showState(int state, String title, String error) {
         session.setMetadata(new MediaMetadata.Builder()
-                .putString(MediaMetadata.METADATA_KEY_TITLE, WidgetHolder.get(this).title())
+                .putString(MediaMetadata.METADATA_KEY_TITLE, title)
                 .build());
         PlaybackState.Builder builder = new PlaybackState.Builder()
                 .setActions(PlaybackState.ACTION_PLAY_FROM_MEDIA_ID)

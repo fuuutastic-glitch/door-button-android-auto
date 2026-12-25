@@ -16,18 +16,24 @@ import android.os.PowerManager;
 public class LockedTestService extends Service {
     static final String ACTION_START = "start";
     static final String ACTION_CANCEL = "cancel";
+    static final String EXTRA_DOOR = "door";
     static final int DELAY_SECONDS = 20;
     private static final String CHANNEL = "test";
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private PowerManager.WakeLock wakeLock;
     private boolean pending;
+    private String doorKey;
 
     private final Runnable fire = () -> {
         pending = false;
         WidgetHolder holder = WidgetHolder.get(this);
         if (holder.isLocked()) {
-            holder.press("Locked test");
+            for (WidgetHolder.Door door : holder.doors()) {
+                if (door.key().equals(doorKey)) {
+                    holder.press(door, "Locked test");
+                }
+            }
         } else {
             holder.log("Locked test: skipped, the phone was not locked");
         }
@@ -65,6 +71,7 @@ public class LockedTestService extends Service {
             wakeLock.acquire(60_000);
         }
         handler.removeCallbacksAndMessages(null);
+        doorKey = intent.getStringExtra(EXTRA_DOOR);
         pending = true;
         handler.postDelayed(fire, DELAY_SECONDS * 1000L);
         WidgetHolder.get(this).log("Locked test: armed, lock the phone within "

@@ -14,29 +14,39 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.TextView;
 
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
-/** Holds the one ButterflyMX widget, and is the only place that can press it. */
+/** Holds the ButterflyMX widgets, and is the only place that can press it. */
 final class WidgetHolder {
     static final String TAG = "DoorButton";
     static final String BUTTERFLY = "com.butterflymx.butterflymx";
     static final String DEFAULT_TITLE = "Open Garage";
     static final int MAX_TITLE = 40;
+    /** Few enough to pick from at a glance while driving. */
+    static final int MAX_DOORS = 4;
     static final int HEIGHT_DP = 220;
     private static final int HOST_ID = 7301;
 
     /** A pressable part of the widget, identified by position and label. */
     static final class Target {
+        final int widget;
         final View view;
         final String path;
         final String label;
 
-        Target(View view, String path, String label) {
+        Target(int widget, View view, String path, String label) {
+            this.widget = widget;
             this.view = view;
             this.path = path;
             this.label = label;
@@ -45,6 +55,30 @@ final class WidgetHolder {
         /** The widget's outermost layer, which Android itself sets to open the widget's app. */
         boolean wholeWidget() {
             return path.equals("0/0");
+        }
+    }
+
+    /** A button the user chose, with its name in the car. */
+    static final class Door {
+        final int widget;
+        final String path;
+        final String label;
+        final String title;
+
+        Door(int widget, String path, String label, String title) {
+            this.widget = widget;
+            this.path = path;
+            this.label = label;
+            this.title = title;
+        }
+
+        boolean isFor(Target target) {
+            return key().equals(target.widget + ":" + target.path) && label.equals(target.label);
+        }
+
+        /** Says which button this is. The same path can exist in several widgets. */
+        String key() {
+            return widget + ":" + path;
         }
     }
 
@@ -59,7 +93,7 @@ final class WidgetHolder {
 
     final AppWidgetHost host;
     final AppWidgetManager manager;
-    AppWidgetHostView view;
+    private final Map<Integer, AppWidgetHostView> views = new HashMap<>();
     Runnable onLog;
 
     private final Context app;
@@ -75,73 +109,157 @@ final class WidgetHolder {
         host.startListening();
     }
 
-    /** The name shown in the car. */
-    String title() {
-        return prefs.getString("title", DEFAULT_TITLE);
+    /** The chosen buttons, in the order the car shows them. */
+    List<Door> doors() {
+        List<Door> out = new ArrayList<>();
+        String saved = prefs.getString("doors", null);
+        if (saved == null) {
+            if (prefs.contains("path")) { // Set up with the first build, which had one button.
+                out.add(new Door(firstWidget(), prefs.getString("path", ""), prefs.getString("label", ""),
+                        prefs.getString("title", DEFAULT_TITLE)));
+            }
+            return out;
+        }
+        try {
+            JSONArray list = new JSONArray(saved);
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject door = list.getJSONObject(i);
+                out.add(new Door(door.optInt("widget", firstWidget()), door.getString("path"), door.getString("label"),
+                        door.getString("title")));
+            }
+        } catch (JSONException e) {
+            log("Saved buttons could not be read. Choose them again.");
+            out.clear();
+        }
+        return out;
     }
 
-    /** Saves a new name. A blank one goes back to the default. */
-    void rename(String title) {
+    private void saveDoors(List<Door> doors) {
+        JSONArray list = new JSONArray();
+        try {
+            for (Door door : doors) {
+                list.put(new JSONObject().put("widget", door.widget).put("path", door.path).put("label", door.label)
+                        .put("title", door.title));
+            }
+        } catch (JSONException e) {
+            throw new IllegalStateException(e); // Cannot happen: every value is plain.
+        }
+        prefs.edit().putString("doors", list.toString())
+                .remove("path").remove("label").remove("title").apply();
+    }
+
+    /** Keeps the names and order of buttons that stay chosen, and adds new ones at the end. */
+    void choose(List<Target> targets) {
+        List<Target> added = new ArrayList<>(targets);
+        List<Door> doors = new ArrayList<>();
+        for (Door door : doors()) {
+            if (added.removeIf(door::isFor)) {
+                doors.add(door);
+            }
+        }
+        for (Target target : added) {
+            doors.add(new Door(target.widget, target.path, target.label, cleanTitle(target.label, "Door")));
+        }
+        saveDoors(doors);
+        log("Chosen buttons: " + doors.size());
+    }
+
+    /** Saves a new name. A blank one goes back to the name in the widget. */
+    void rename(int index, String title) {
+        List<Door> doors = doors();
+        Door old = doors.get(index);
+        Door door = new Door(old.widget, old.path, old.label, cleanTitle(title, cleanTitle(old.label, "Door")));
+        doors.set(index, door);
+        saveDoors(doors);
+        log("Name in the car: " + door.title);
+    }
+
+    void moveUp(int index) {
+        List<Door> doors = doors();
+        Collections.swap(doors, index, index - 1);
+        saveDoors(doors);
+    }
+
+    private static String cleanTitle(String title, String fallback) {
         String clean = title.replaceAll("\\s+", " ").trim();
-        if (clean.isEmpty()) {
-            prefs.edit().remove("title").apply();
-        } else {
-            prefs.edit().putString("title",
-                    clean.substring(0, Math.min(clean.length(), MAX_TITLE))).apply();
+        return clean.isEmpty() ? fallback
+                : clean.substring(0, Math.min(clean.length(), MAX_TITLE)).trim();
+    }
+    /** The widgets added so far, oldest first. */
+    List<Integer> widgets() {
+        List<Integer> out = new ArrayList<>();
+        for (String id : prefs.getString("widgets", "").split(",")) {
+            if (!id.isEmpty()) {
+                out.add(Integer.parseInt(id));
+            }
         }
-        log("Name in the car: " + title());
-    }
-
-    int widgetId() {
-        return prefs.getInt("widgetId", AppWidgetManager.INVALID_APPWIDGET_ID);
-    }
-
-    void saveWidget(int id) {
-        int old = widgetId();
-        if (old != AppWidgetManager.INVALID_APPWIDGET_ID && old != id) {
-            host.deleteAppWidgetId(old);
+        // Earlier builds held a single widget.
+        int only = prefs.getInt("widgetId", AppWidgetManager.INVALID_APPWIDGET_ID);
+        if (out.isEmpty() && only != AppWidgetManager.INVALID_APPWIDGET_ID) {
+            out.add(only);
         }
-        prefs.edit().remove("path").remove("label").putInt("widgetId", id).apply();
-        view = null;
+        return out;
     }
 
-    void removeWidget() {
-        int old = widgetId();
-        if (old != AppWidgetManager.INVALID_APPWIDGET_ID) {
-            host.deleteAppWidgetId(old);
+    private int firstWidget() {
+        List<Integer> ids = widgets();
+        return ids.isEmpty() ? AppWidgetManager.INVALID_APPWIDGET_ID : ids.get(0);
+    }
+
+    private void saveWidgets(List<Integer> ids) {
+        List<Door> doors = doors(); // Read first: doors from earlier builds rely on the old id.
+        StringBuilder text = new StringBuilder();
+        for (int id : ids) {
+            text.append(id).append(',');
         }
-        prefs.edit().remove("path").remove("label").remove("widgetId").apply();
-        view = null;
+        prefs.edit().putString("widgets", text.toString()).remove("widgetId").apply();
+        doors.removeIf(door -> !ids.contains(door.widget));
+        saveDoors(doors);
     }
 
-    AppWidgetHostView obtainView() {
+    void addWidget(int id) {
+        List<Integer> ids = widgets();
+        ids.add(id);
+        saveWidgets(ids);
+    }
+
+    /** Removes a widget and the buttons that came from it. */
+    void removeWidget(int id) {
+        host.deleteAppWidgetId(id);
+        views.remove(id);
+        List<Integer> ids = widgets();
+        ids.remove(Integer.valueOf(id));
+        saveWidgets(ids);
+    }
+
+    AppWidgetHostView obtainView(int id) {
+        AppWidgetHostView view = views.get(id);
         if (view == null) {
-            int id = widgetId();
-            AppWidgetProviderInfo info =
-                    id == AppWidgetManager.INVALID_APPWIDGET_ID ? null : manager.getAppWidgetInfo(id);
+            AppWidgetProviderInfo info = manager.getAppWidgetInfo(id);
             if (info != null) {
                 view = host.createView(app, id, info);
+                views.put(id, view);
             }
         }
         return view;
     }
 
     /** Asks for the same widget size on the phone and in the car, so the layout matches. */
-    void applySize() {
+    void applySize(AppWidgetHostView view) {
         view.updateAppWidgetSize(new Bundle(),
                 Collections.singletonList(new SizeF(widthDp(), HEIGHT_DP)));
     }
-
     private int widthDp() {
         return app.getResources().getConfiguration().screenWidthDp - 32;
     }
 
-    /** Gets the widget ready when the phone screen is not showing it. */
-    private void prepare() {
-        if (obtainView() == null || view.isAttachedToWindow()) {
+    /** Gets a widget ready when the phone screen is not showing it. */
+    private void prepare(int id) {
+        AppWidgetHostView view = obtainView(id);
+        if (view == null || view.isAttachedToWindow()) {
             return;
         }
-        applySize();
+        applySize(view);
         float density = app.getResources().getDisplayMetrics().density;
         int width = Math.round(widthDp() * density);
         int height = Math.round(HEIGHT_DP * density);
@@ -150,51 +268,48 @@ final class WidgetHolder {
         view.layout(0, 0, width, height);
     }
 
-    /** Says why the chosen button cannot be pressed, or returns null if it can. */
-    String problem() {
-        if (!hasChoice()) {
-            return "Finish setup on the phone";
-        }
-        prepare();
-        Target target = chosenTarget();
+    /** Says why a chosen button cannot be pressed, or returns null if it can. */
+    String problem(Door door) {
+        prepare(door.widget);
+        Target target = find(door);
         if (target == null) {
             return "Button not found";
         }
-        return target.label.equals(prefs.getString("label", ""))
-                ? null : "Button has changed, choose it again";
+        return target.label.equals(door.label) ? null : "Button has changed, choose it again";
     }
 
-    private Target chosenTarget() {
-        String path = prefs.getString("path", "");
+    private Target find(Door door) {
         for (Target target : findTargets()) {
-            if (target.path.equals(path)) {
+            if (target.widget == door.widget && target.path.equals(door.path)) {
                 return target;
             }
         }
         return null;
     }
-
     List<Target> findTargets() {
         List<Target> out = new ArrayList<>();
-        if (view != null) {
-            collect(view, "0", out);
+        for (int id : widgets()) {
+            AppWidgetHostView view = obtainView(id);
+            if (view != null) {
+                collect(id, view, "0", out);
+            }
         }
         return out;
     }
 
-    private static void collect(View v, String path, List<Target> out) {
+    private static void collect(int widget, View v, String path, List<Target> out) {
         if (v.getVisibility() != View.VISIBLE) {
             return;
         }
         if (v.hasOnClickListeners() && v.isEnabled()) {
             StringBuilder text = new StringBuilder();
             describe(v, text);
-            out.add(new Target(v, path, text.toString().trim()));
+            out.add(new Target(widget, v, path, text.toString().trim()));
         }
         if (v instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) v;
             for (int i = 0; i < group.getChildCount(); i++) {
-                collect(group.getChildAt(i), path + "/" + i, out);
+                collect(widget, group.getChildAt(i), path + "/" + i, out);
             }
         }
     }
@@ -217,19 +332,6 @@ final class WidgetHolder {
         }
     }
 
-    void choose(Target target) {
-        prefs.edit().putString("path", target.path).putString("label", target.label).apply();
-        log("Chosen button: " + name(target.label));
-    }
-
-    boolean hasChoice() {
-        return prefs.contains("path");
-    }
-
-    String chosenName() {
-        return hasChoice() ? name(prefs.getString("label", "")) : "none";
-    }
-
     static String name(String label) {
         return label.isEmpty() ? "(no label)" : "\"" + label + "\"";
     }
@@ -239,22 +341,20 @@ final class WidgetHolder {
     }
 
     /**
-     * Presses the chosen button once. Refuses if the widget no longer matches what was
+     * Presses one chosen button once. Refuses if the widget no longer matches what was
      * chosen, so that a changed layout cannot open a different door.
      */
-    boolean press(String reason) {
-        String problem = problem();
+    boolean press(Door door, String reason) {
+        String problem = problem(door);
         if (problem != null) {
-            log(reason + ": refused. " + problem);
+            log(reason + ": refused " + name(door.title) + ". " + problem);
             return false;
         }
-        Target target = chosenTarget();
-        boolean handled = target.view.performClick();
-        log(reason + ": pressed " + name(target.label) + ", locked=" + isLocked()
+        boolean handled = find(door).view.performClick();
+        log(reason + ": pressed " + name(door.title) + ", locked=" + isLocked()
                 + ", handled=" + handled);
         return handled;
     }
-
     void log(String message) {
         Log.i(TAG, message);
         String time = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());

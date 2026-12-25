@@ -13,6 +13,7 @@ import android.os.Bundle;
 import android.os.Process;
 import android.text.InputFilter;
 import android.text.InputType;
+import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -23,26 +24,27 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.function.Consumer;
 
 public class MainActivity extends Activity {
     private static final int REQUEST_BIND = 1;
     private static final int REQUEST_CONFIGURE = 2;
 
     private WidgetHolder holder;
-    private GuardedFrame frame;
-    private TextView chosen;
-    private TextView carName;
+    private LinearLayout widgetList;
+    private boolean allowTaps;
+    private LinearLayout doorList;
     private TextView logView;
     private MediaBrowser browser;
     private int pendingId = AppWidgetManager.INVALID_APPWIDGET_ID;
 
     /** Swallows touches on the widget unless direct taps have been switched on. */
-    private static final class GuardedFrame extends FrameLayout {
-        boolean allowTaps;
-
+    private final class GuardedFrame extends FrameLayout {
         GuardedFrame(Activity activity) {
             super(activity);
         }
@@ -70,39 +72,38 @@ public class MainActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(16), dp(16), dp(16), dp(16));
 
-        root.addView(button("1. Add ButterflyMX widget", v -> pickWidget()));
-        frame = new GuardedFrame(this);
-        frame.setBackgroundColor(0xFFE0E0E0);
-        root.addView(frame, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(WidgetHolder.HEIGHT_DP)));
-
+        root.addView(button("1. Add a ButterflyMX widget", v -> pickWidget()));
+        TextView hint = new TextView(this);
+        hint.setText("If a widget only offers one door, add another widget for each door.");
+        root.addView(hint);
+        widgetList = new LinearLayout(this);
+        widgetList.setOrientation(LinearLayout.VERTICAL);
+        root.addView(widgetList);
         CheckBox direct = new CheckBox(this);
-        direct.setText("Let me tap the widget directly (this can open a door)");
-        direct.setOnCheckedChangeListener((b, on) -> frame.allowTaps = on);
+        direct.setText("Let me tap the widgets directly (this can open a door)");
+        direct.setOnCheckedChangeListener((b, on) -> allowTaps = on);
         root.addView(direct);
 
-        root.addView(button("2. Choose the button to press", v -> chooseButton()));
-        chosen = new TextView(this);
-        root.addView(chosen);
-        root.addView(button("3. Name it for the car", v -> rename()));
-        carName = new TextView(this);
-        root.addView(carName);
-        root.addView(button("4. Unlocked test: OPENS THE DOOR", v -> confirm(
+        root.addView(button("2. Choose the buttons (up to " + WidgetHolder.MAX_DOORS + ")",
+                v -> chooseButtons()));
+        TextView heading = new TextView(this);
+        heading.setText("3. Name them for the car, most used first:");
+        root.addView(heading);
+        doorList = new LinearLayout(this);
+        doorList.setOrientation(LinearLayout.VERTICAL);
+        root.addView(doorList);
+        root.addView(button("4. Unlocked test: OPENS A DOOR", v -> pickDoor(door -> confirm(door,
                 "The door will open as soon as you tap Open.",
-                () -> holder.press("Unlocked test"))));
-        root.addView(button("5. Locked test: OPENS THE DOOR", v -> confirm(
+                () -> holder.press(door, "Unlocked test")))));
+        root.addView(button("5. Locked test: OPENS A DOOR", v -> pickDoor(door -> confirm(door,
                 "After you tap Open, lock the phone. The door will be triggered "
                         + LockedTestService.DELAY_SECONDS + " seconds later.",
                 () -> startForegroundService(new Intent(this, LockedTestService.class)
-                        .setAction(LockedTestService.ACTION_START)))));
+                        .setAction(LockedTestService.ACTION_START)
+                        .putExtra(LockedTestService.EXTRA_DOOR, door.key()))))));
         root.addView(button("Cancel locked test", v ->
                 stopServiceWithLog()));
-        root.addView(button("Check car setup (does not open the door)", v -> checkCar()));
-        root.addView(button("Remove widget", v -> {
-            holder.removeWidget();
-            refresh();
-            CarService.refresh();
-        }));
+        root.addView(button("Check car setup (does not open a door)", v -> checkCar()));
 
         logView = new TextView(this);
         logView.setTextIsSelectable(true);
@@ -170,22 +171,16 @@ public class MainActivity extends Activity {
     }
 
     private void refresh() {
-        frame.removeAllViews();
-        AppWidgetHostView view = holder.obtainView();
-        if (view != null) {
-            if (view.getParent() != null) {
-                ((ViewGroup) view.getParent()).removeView(view);
-            }
-            frame.addView(view, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-            holder.applySize();
-        }
-        chosen.setText("Chosen button: " + holder.chosenName());
-        carName.setText("Name in the car: " + holder.title());
+        showWidgets();
+        showDoors();
         logView.setText(holder.logText());
     }
 
     private void pickWidget() {
+        if (holder.widgets().size() >= WidgetHolder.MAX_DOORS) {
+            holder.log("You can add up to " + WidgetHolder.MAX_DOORS + " widgets");
+            return;
+        }
         List<AppWidgetProviderInfo> providers = holder.manager.getInstalledProvidersForPackage(
                 WidgetHolder.BUTTERFLY, Process.myUserHandle());
         if (providers.isEmpty()) {
@@ -237,7 +232,7 @@ public class MainActivity extends Activity {
     }
 
     private void finishAdding() {
-        holder.saveWidget(pendingId);
+        holder.addWidget(pendingId);
         pendingId = AppWidgetManager.INVALID_APPWIDGET_ID;
         holder.log("Widget added");
         refresh();
@@ -262,7 +257,74 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void chooseButton() {
+    private void showWidgets() {
+        clearWidgets();
+        for (int id : holder.widgets()) {
+            AppWidgetHostView view = holder.obtainView(id);
+            GuardedFrame frame = new GuardedFrame(this);
+            frame.setBackgroundColor(0xFFE0E0E0);
+            if (view != null) {
+                if (view.getParent() != null) {
+                    ((ViewGroup) view.getParent()).removeView(view);
+                }
+                frame.addView(view, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                holder.applySize(view);
+            }
+            widgetList.addView(frame, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(WidgetHolder.HEIGHT_DP)));
+            widgetList.addView(button("Remove this widget", v -> {
+                holder.removeWidget(id);
+                changed();
+            }));
+        }
+    }
+
+    /** Lets go of the widgets' views, which outlive this screen. */
+    private void clearWidgets() {
+        for (int i = 0; i < widgetList.getChildCount(); i++) {
+            if (widgetList.getChildAt(i) instanceof GuardedFrame) {
+                ((GuardedFrame) widgetList.getChildAt(i)).removeAllViews();
+            }
+        }
+        widgetList.removeAllViews();
+    }
+
+    private void showDoors() {
+        doorList.removeAllViews();
+        List<WidgetHolder.Door> doors = holder.doors();
+        if (doors.isEmpty()) {
+            TextView none = new TextView(this);
+            none.setText("No buttons chosen yet");
+            doorList.addView(none);
+        }
+        for (int i = 0; i < doors.size(); i++) {
+            int index = i;
+            LinearLayout row = new LinearLayout(this);
+            row.setBaselineAligned(false); // Otherwise the second line of text is cut off.
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            TextView name = new TextView(this);
+            name.setText(doors.get(i).title + "\nin the widget: "
+                    + WidgetHolder.name(doors.get(i).label));
+            row.addView(name, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            if (i > 0) {
+                row.addView(button("Move up", v -> {
+                    holder.moveUp(index);
+                    changed();
+                }));
+            }
+            row.addView(button("Rename", v -> rename(index)));
+            doorList.addView(row);
+        }
+    }
+
+    private void changed() {
+        refresh();
+        CarService.refresh();
+    }
+
+    private void chooseButtons() {
         List<WidgetHolder.Target> targets = holder.findTargets();
         if (targets.isEmpty()) {
             holder.log("No pressable buttons found in the widget");
@@ -270,28 +332,56 @@ public class MainActivity extends Activity {
         }
         // Android often makes the whole widget pressable too, so list that last.
         targets.sort(Comparator.comparing(WidgetHolder.Target::wholeWidget));
+        List<WidgetHolder.Door> doors = holder.doors();
+        List<Integer> widgets = holder.widgets();
         String[] names = new String[targets.size()];
+        boolean[] on = new boolean[targets.size()];
         for (int i = 0; i < names.length; i++) {
-            names[i] = targets.get(i).wholeWidget()
+            WidgetHolder.Target target = targets.get(i);
+            names[i] = target.wholeWidget()
                     ? "The whole widget (usually only opens ButterflyMX)"
-                    : (i + 1) + ". " + WidgetHolder.name(targets.get(i).label);
+                    : (i + 1) + ". " + WidgetHolder.name(target.label);
+            if (widgets.size() > 1) {
+                names[i] += ", widget " + (widgets.indexOf(target.widget) + 1);
+            }
+            on[i] = doors.stream().anyMatch(door -> door.isFor(target));
         }
         new AlertDialog.Builder(this)
-                .setTitle("Which button opens the door?")
-                .setItems(names, (d, which) -> {
-                    holder.choose(targets.get(which));
-                    refresh();
-                    CarService.refresh();
+                .setTitle(targets.get(0).wholeWidget()
+                        ? "Only one choice. If the widget is still loading, cancel and try again."
+                        : "Which buttons do you want in the car?")
+                .setMultiChoiceItems(names, on, (d, which, checked) -> {
+                    int count = 0;
+                    for (boolean b : on) {
+                        count += b ? 1 : 0;
+                    }
+                    if (count > WidgetHolder.MAX_DOORS) {
+                        on[which] = false;
+                        ((AlertDialog) d).getListView().setItemChecked(which, false);
+                        Toast.makeText(this, "You can choose up to " + WidgetHolder.MAX_DOORS,
+                                Toast.LENGTH_SHORT).show();
+                    }
                 })
+                .setPositiveButton("Save", (d, w) -> {
+                    List<WidgetHolder.Target> picked = new ArrayList<>();
+                    for (int i = 0; i < on.length; i++) {
+                        if (on[i]) {
+                            picked.add(targets.get(i));
+                        }
+                    }
+                    holder.choose(picked);
+                    changed();
+                })
+                .setNegativeButton("Cancel", null)
                 .show();
     }
 
-    private void rename() {
+    private void rename(int index) {
         EditText box = new EditText(this);
         box.setSingleLine(true);
         box.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_WORDS);
         box.setFilters(new InputFilter[] {new InputFilter.LengthFilter(WidgetHolder.MAX_TITLE)});
-        box.setText(holder.title());
+        box.setText(holder.doors().get(index).title);
         box.selectAll();
         FrameLayout padded = new FrameLayout(this);
         padded.setPadding(dp(20), dp(8), dp(20), 0);
@@ -300,27 +390,40 @@ public class MainActivity extends Activity {
                 .setTitle("Name shown in the car")
                 .setView(padded)
                 .setPositiveButton("Save", (d, w) -> {
-                    holder.rename(box.getText().toString());
-                    refresh();
-                    CarService.refresh();
+                    holder.rename(index, box.getText().toString());
+                    changed();
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
     }
 
-    private void confirm(String message, Runnable action) {
-        if (!holder.hasChoice()) {
-            holder.log("Choose the button first");
-            return;
+    /** Asks which door to test, unless there is only one. */
+    private void pickDoor(Consumer<WidgetHolder.Door> then) {
+        List<WidgetHolder.Door> doors = holder.doors();
+        if (doors.isEmpty()) {
+            holder.log("Choose a button first");
+        } else if (doors.size() == 1) {
+            then.accept(doors.get(0));
+        } else {
+            String[] names = new String[doors.size()];
+            for (int i = 0; i < names.length; i++) {
+                names[i] = doors.get(i).title;
+            }
+            new AlertDialog.Builder(this)
+                    .setTitle("Which door?")
+                    .setItems(names, (d, which) -> then.accept(doors.get(which)))
+                    .show();
         }
+    }
+
+    private void confirm(WidgetHolder.Door door, String message, Runnable action) {
         new AlertDialog.Builder(this)
-                .setTitle("Open " + holder.chosenName() + "?")
+                .setTitle("Open " + WidgetHolder.name(door.title) + "?")
                 .setMessage("Only continue if you can see the door and it is clear.\n\n" + message)
                 .setPositiveButton("Open", (d, w) -> action.run())
                 .setNegativeButton("Cancel", null)
                 .show();
     }
-
     @Override
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
@@ -333,7 +436,7 @@ public class MainActivity extends Activity {
             browser.disconnect();
         }
         holder.onLog = null;
-        frame.removeAllViews();
+        clearWidgets();
         super.onDestroy();
     }
 }
