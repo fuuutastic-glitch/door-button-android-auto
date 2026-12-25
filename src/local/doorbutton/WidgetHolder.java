@@ -27,9 +27,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
-/** Holds the ButterflyMX widgets, and is the only place that can press it. */
+/** Holds the ButterflyMX widgets, and is the only place that can press them. */
 final class WidgetHolder {
-    static final String TAG = "DoorButton";
+    private static final String TAG = "DoorButton";
     static final String BUTTERFLY = "com.butterflymx.butterflymx";
     static final String DEFAULT_TITLE = "Open Garage";
     static final int MAX_TITLE = 40;
@@ -115,8 +115,8 @@ final class WidgetHolder {
         String saved = prefs.getString("doors", null);
         if (saved == null) {
             if (prefs.contains("path")) { // Set up with the first build, which had one button.
-                out.add(new Door(firstWidget(), prefs.getString("path", ""), prefs.getString("label", ""),
-                        prefs.getString("title", DEFAULT_TITLE)));
+                out.add(new Door(firstWidget(), prefs.getString("path", ""),
+                        prefs.getString("label", ""), prefs.getString("title", DEFAULT_TITLE)));
             }
             return out;
         }
@@ -124,8 +124,8 @@ final class WidgetHolder {
             JSONArray list = new JSONArray(saved);
             for (int i = 0; i < list.length(); i++) {
                 JSONObject door = list.getJSONObject(i);
-                out.add(new Door(door.optInt("widget", firstWidget()), door.getString("path"), door.getString("label"),
-                        door.getString("title")));
+                out.add(new Door(door.optInt("widget", firstWidget()), door.getString("path"),
+                        door.getString("label"), door.getString("title")));
             }
         } catch (JSONException e) {
             log("Saved buttons could not be read. Choose them again.");
@@ -138,8 +138,8 @@ final class WidgetHolder {
         JSONArray list = new JSONArray();
         try {
             for (Door door : doors) {
-                list.put(new JSONObject().put("widget", door.widget).put("path", door.path).put("label", door.label)
-                        .put("title", door.title));
+                list.put(new JSONObject().put("widget", door.widget).put("path", door.path)
+                        .put("label", door.label).put("title", door.title));
             }
         } catch (JSONException e) {
             throw new IllegalStateException(e); // Cannot happen: every value is plain.
@@ -158,7 +158,8 @@ final class WidgetHolder {
             }
         }
         for (Target target : added) {
-            doors.add(new Door(target.widget, target.path, target.label, cleanTitle(target.label, "Door")));
+            doors.add(new Door(target.widget, target.path, target.label,
+                    cleanTitle(target.label, "Door")));
         }
         saveDoors(doors);
         log("Chosen buttons: " + doors.size());
@@ -168,10 +169,10 @@ final class WidgetHolder {
     void rename(int index, String title) {
         List<Door> doors = doors();
         Door old = doors.get(index);
-        Door door = new Door(old.widget, old.path, old.label, cleanTitle(title, cleanTitle(old.label, "Door")));
-        doors.set(index, door);
+        String name = cleanTitle(title, cleanTitle(old.label, "Door"));
+        doors.set(index, new Door(old.widget, old.path, old.label, name));
         saveDoors(doors);
-        log("Name in the car: " + door.title);
+        log("Name in the car: " + name);
     }
 
     void moveUp(int index) {
@@ -185,6 +186,7 @@ final class WidgetHolder {
         return clean.isEmpty() ? fallback
                 : clean.substring(0, Math.min(clean.length(), MAX_TITLE)).trim();
     }
+
     /** The widgets added so far, oldest first. */
     List<Integer> widgets() {
         List<Integer> out = new ArrayList<>();
@@ -249,6 +251,7 @@ final class WidgetHolder {
         view.updateAppWidgetSize(new Bundle(),
                 Collections.singletonList(new SizeF(widthDp(), HEIGHT_DP)));
     }
+
     private int widthDp() {
         return app.getResources().getConfiguration().screenWidthDp - 32;
     }
@@ -270,8 +273,10 @@ final class WidgetHolder {
 
     /** Says why a chosen button cannot be pressed, or returns null if it can. */
     String problem(Door door) {
-        prepare(door.widget);
-        Target target = find(door);
+        return problemWith(door, find(door));
+    }
+
+    private static String problemWith(Door door, Target target) {
         if (target == null) {
             return "Button not found";
         }
@@ -279,6 +284,7 @@ final class WidgetHolder {
     }
 
     private Target find(Door door) {
+        prepare(door.widget);
         for (Target target : findTargets()) {
             if (target.widget == door.widget && target.path.equals(door.path)) {
                 return target;
@@ -286,6 +292,7 @@ final class WidgetHolder {
         }
         return null;
     }
+
     List<Target> findTargets() {
         List<Target> out = new ArrayList<>();
         for (int id : widgets()) {
@@ -345,16 +352,18 @@ final class WidgetHolder {
      * chosen, so that a changed layout cannot open a different door.
      */
     boolean press(Door door, String reason) {
-        String problem = problem(door);
+        Target target = find(door);
+        String problem = problemWith(door, target);
         if (problem != null) {
             log(reason + ": refused " + name(door.title) + ". " + problem);
             return false;
         }
-        boolean handled = find(door).view.performClick();
+        boolean handled = target.view.performClick();
         log(reason + ": pressed " + name(door.title) + ", locked=" + isLocked()
                 + ", handled=" + handled);
         return handled;
     }
+
     void log(String message) {
         Log.i(TAG, message);
         String time = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());

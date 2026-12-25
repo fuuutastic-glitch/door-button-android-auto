@@ -37,10 +37,10 @@ public class MainActivity extends Activity {
 
     private WidgetHolder holder;
     private LinearLayout widgetList;
-    private boolean allowTaps;
     private LinearLayout doorList;
     private TextView logView;
     private MediaBrowser browser;
+    private boolean allowTaps;
     private int pendingId = AppWidgetManager.INVALID_APPWIDGET_ID;
 
     /** Swallows touches on the widget unless direct taps have been switched on. */
@@ -79,6 +79,7 @@ public class MainActivity extends Activity {
         widgetList = new LinearLayout(this);
         widgetList.setOrientation(LinearLayout.VERTICAL);
         root.addView(widgetList);
+
         CheckBox direct = new CheckBox(this);
         direct.setText("Let me tap the widgets directly (this can open a door)");
         direct.setOnCheckedChangeListener((b, on) -> allowTaps = on);
@@ -102,7 +103,8 @@ public class MainActivity extends Activity {
                         .setAction(LockedTestService.ACTION_START)
                         .putExtra(LockedTestService.EXTRA_DOOR, door.key()))))));
         root.addView(button("Cancel locked test", v ->
-                stopServiceWithLog()));
+                startService(new Intent(this, LockedTestService.class)
+                        .setAction(LockedTestService.ACTION_CANCEL))));
         root.addView(button("Check car setup (does not open a door)", v -> checkCar()));
 
         logView = new TextView(this);
@@ -118,7 +120,7 @@ public class MainActivity extends Activity {
         refresh();
     }
 
-    /** Walks the same menu Android Auto shows, without tapping the button. */
+    /** Walks the same menu Android Auto shows, without tapping a door. */
     private void checkCar() {
         if (browser != null) {
             browser.disconnect();
@@ -152,10 +154,10 @@ public class MainActivity extends Activity {
         browser.connect();
     }
 
-    private void stopServiceWithLog() {
-        if (stopService(new Intent(this, LockedTestService.class))) {
-            holder.log("Locked test: cancelled");
-        }
+    /** The log can be off the bottom of the screen, so show the message as well. */
+    private void tell(String message) {
+        holder.log(message);
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
     }
 
     private Button button(String text, View.OnClickListener listener) {
@@ -178,13 +180,13 @@ public class MainActivity extends Activity {
 
     private void pickWidget() {
         if (holder.widgets().size() >= WidgetHolder.MAX_DOORS) {
-            holder.log("You can add up to " + WidgetHolder.MAX_DOORS + " widgets");
+            tell("You can add up to " + WidgetHolder.MAX_DOORS + " widgets");
             return;
         }
         List<AppWidgetProviderInfo> providers = holder.manager.getInstalledProvidersForPackage(
                 WidgetHolder.BUTTERFLY, Process.myUserHandle());
         if (providers.isEmpty()) {
-            holder.log("No ButterflyMX widgets found. Is the ButterflyMX app installed?");
+            tell("No ButterflyMX widgets found. Is the ButterflyMX app installed?");
             return;
         }
         String[] names = new String[providers.size()];
@@ -235,8 +237,7 @@ public class MainActivity extends Activity {
         holder.addWidget(pendingId);
         pendingId = AppWidgetManager.INVALID_APPWIDGET_ID;
         holder.log("Widget added");
-        refresh();
-        CarService.refresh();
+        changed();
     }
 
     @Override
@@ -319,6 +320,7 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Updates this screen and the car. */
     private void changed() {
         refresh();
         CarService.refresh();
@@ -327,12 +329,20 @@ public class MainActivity extends Activity {
     private void chooseButtons() {
         List<WidgetHolder.Target> targets = holder.findTargets();
         if (targets.isEmpty()) {
-            holder.log("No pressable buttons found in the widget");
+            tell("No pressable buttons found in the widget");
             return;
+        }
+        List<WidgetHolder.Door> doors = holder.doors();
+        for (WidgetHolder.Door door : doors) {
+            // Otherwise saving now would drop a door whose widget has not loaded yet.
+            if (targets.stream().noneMatch(target -> target.widget == door.widget
+                    && (!target.wholeWidget() || door.isFor(target)))) {
+                tell("The widget for " + door.title + " is still loading. Try again shortly.");
+                return;
+            }
         }
         // Android often makes the whole widget pressable too, so list that last.
         targets.sort(Comparator.comparing(WidgetHolder.Target::wholeWidget));
-        List<WidgetHolder.Door> doors = holder.doors();
         List<Integer> widgets = holder.widgets();
         String[] names = new String[targets.size()];
         boolean[] on = new boolean[targets.size()];
@@ -358,8 +368,7 @@ public class MainActivity extends Activity {
                     if (count > WidgetHolder.MAX_DOORS) {
                         on[which] = false;
                         ((AlertDialog) d).getListView().setItemChecked(which, false);
-                        Toast.makeText(this, "You can choose up to " + WidgetHolder.MAX_DOORS,
-                                Toast.LENGTH_SHORT).show();
+                        tell("You can choose up to " + WidgetHolder.MAX_DOORS);
                     }
                 })
                 .setPositiveButton("Save", (d, w) -> {
@@ -401,7 +410,7 @@ public class MainActivity extends Activity {
     private void pickDoor(Consumer<WidgetHolder.Door> then) {
         List<WidgetHolder.Door> doors = holder.doors();
         if (doors.isEmpty()) {
-            holder.log("Choose a button first");
+            tell("Choose a button first");
         } else if (doors.size() == 1) {
             then.accept(doors.get(0));
         } else {
@@ -424,6 +433,7 @@ public class MainActivity extends Activity {
                 .setNegativeButton("Cancel", null)
                 .show();
     }
+
     @Override
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
